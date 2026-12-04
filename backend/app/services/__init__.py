@@ -6,6 +6,9 @@ from app.services.heritage_item import HeritageItemService
 from app.services.inheritor import InheritorService
 from app.services.skill_record import SkillRecordService
 from app.services.workshop import WorkshopService
+from app.services.workshop_class import WorkshopClassService
+from app.services.enrollment import EnrollmentService
+from app.services.class_voucher import ClassVoucherService
 from app.services.training import TrainingService
 from app.services.exhibition import ExhibitionService
 from app.services.survey import SurveyService
@@ -26,6 +29,9 @@ SERVICES: dict[str, BaseModuleService] = {
     "inheritor": InheritorService(),
     "skill_record": SkillRecordService(),
     "workshop": WorkshopService(),
+    "workshop_class": WorkshopClassService(),
+    "enrollment": EnrollmentService(),
+    "class_voucher": ClassVoucherService(),
     "training": TrainingService(),
     "exhibition": ExhibitionService(),
     "survey": SurveyService(),

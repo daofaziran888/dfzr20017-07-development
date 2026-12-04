@@ -168,7 +168,17 @@ async function submitCreate() {
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    let remark: string | undefined
+    if (action === '调整容量') {
+      const input = window.prompt('请输入新的班次容量（非负整数，不能低于当前在读人数）', String(row['班次容量'] ?? ''))
+      if (input === null) return
+      remark = input.trim()
+      if (!/^\d+$/.test(remark)) {
+        errorMessage.value = '班次容量须为非负整数'
+        return
+      }
+    }
+    const result = await applyAction(meta.key, Number(row.id), action, remark)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {

@@ -259,3 +259,323 @@ def get_restoration_recommendations() -> list[dict[str, Any]]:
                     "suggested_action": "建议启动修复保护",
                 })
     return recommendations
+
+
+# ---- 传习班次、在读归班与换班名额规则 ----
+
+# 换班名额凭单状态
+VOUCHER_DRAFT = "草稿"
+VOUCHER_PENDING = "待决"
+VOUCHER_ADMITTED = "准入"
+VOUCHER_REJECTED = "不准入"
+VOUCHER_DONE = "已换班"
+VOUCHER_WITHDRAWN = "已撤回"
+# 在读归班状态
+ENROLLMENT_ACTIVE = "在读"
+ENROLLMENT_LEFT = "已离班"
+# 传习班次状态
+CLASS_OPEN = "开班中"
+CLASS_ENDED = "已结束"
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _bump_version(version: Any) -> str:
+    text = str(version or "v1").strip() or "v1"
+    if text.startswith("v") and text[1:].isdigit():
+        return f"v{int(text[1:]) + 1}"
+    return "v2"
+
+
+def now_text() -> str:
+    from datetime import datetime
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_confirmed_workshops() -> list[dict[str, Any]]:
+    """已确认的传习场所。"""
+    return [r for r in store.rows("workshop") if r.get("status") == "已确认"]
+
+
+def find_workshop(venue_name: str) -> dict[str, Any] | None:
+    return next((r for r in get_confirmed_workshops()
+                 if r.get("场所名称") == venue_name), None)
+
+
+def workshop_capacity(venue_name: str) -> int | None:
+    """场所学员容量；场所未确认时返回 None。"""
+    workshop = find_workshop(venue_name)
+    if workshop is None:
+        return None
+    return _to_int(workshop.get("学员容量"), 0)
+
+
+def find_class(class_name: str, venue_name: str | None = None) -> dict[str, Any] | None:
+    for row in store.rows("workshop_class"):
+        if row.get("班次名称") != class_name or row.get("status") == "已撤回":
+            continue
+        if venue_name is not None and row.get("场所名称") != venue_name:
+            continue
+        return row
+    return None
+
+
+def class_effective_capacity(class_row: dict[str, Any]) -> int:
+    """本期人数上限按场所和开课周期核算：场所学员容量与班次容量取小。
+
+    已结束的班次不再支撑本期调入，有效容量按 0 处理。
+    """
+    if class_row.get("status") == CLASS_ENDED:
+        return 0
+    class_cap = _to_int(class_row.get("班次容量"), 0)
+    site_cap = workshop_capacity(class_row.get("场所名称", ""))
+    if site_cap is None:
+        return class_cap
+    return min(site_cap, class_cap)
+
+
+def active_enrollments(
+    class_name: str | None = None,
+    student: str | None = None,
+) -> list[dict[str, Any]]:
+    """当前实际在读的归班记录。"""
+    rows = [r for r in store.rows("enrollment") if r.get("status") == ENROLLMENT_ACTIVE]
+    if class_name is not None:
+        rows = [r for r in rows if r.get("班次名称") == class_name]
+    if student is not None:
+        rows = [r for r in rows if r.get("学员姓名") == student]
+    return rows
+
+
+def pending_vouchers(
+    target_class: str | None = None,
+    student: str | None = None,
+) -> list[dict[str, Any]]:
+    """待决换班凭单：原申请未返回前持续预占目标班席位。"""
+    rows = [r for r in store.rows("class_voucher") if r.get("status") == VOUCHER_PENDING]
+    if target_class is not None:
+        rows = [r for r in rows if r.get("目标班次") == target_class]
+    if student is not None:
+        rows = [r for r in rows if r.get("学员姓名") == student]
+    return rows
+
+
+def class_occupancy(class_name: str) -> int:
+    """硬占用：在读归班 + 已生效换班落入本班的席位。"""
+    enrolled = len(active_enrollments(class_name=class_name))
+    moved = sum(
+        1 for r in store.rows("class_voucher")
+        if r.get("目标班次") == class_name and r.get("status") == VOUCHER_DONE
+    )
+    return enrolled + moved
+
+
+def class_reserved(class_name: str, exclude_id: int | None = None) -> int:
+    """待决换班预占席位；exclude_id 用于办理时排除凭单自身。"""
+    return sum(1 for r in pending_vouchers(target_class=class_name)
+               if r.get("id") != exclude_id)
+
+
+def class_capacity_detail(class_row: dict[str, Any]) -> dict[str, Any]:
+    name = class_row.get("班次名称", "")
+    site_cap = workshop_capacity(class_row.get("场所名称", ""))
+    effective = class_effective_capacity(class_row)
+    occupied = class_occupancy(name)
+    reserved = class_reserved(name)
+    return {
+        "班次名称": name,
+        "场所名称": class_row.get("场所名称", ""),
+        "开课周期": class_row.get("开课周期", ""),
+        "状态": class_row.get("status", ""),
+        "场所容量": site_cap,
+        "班次容量": _to_int(class_row.get("班次容量"), 0),
+        "有效容量": effective,
+        "硬占用": occupied,
+        "待决预占": reserved,
+        "剩余名额": effective - occupied - reserved,
+    }
+
+
+def evaluate_voucher_admission(
+    student: str,
+    venue: str,
+    origin: str,
+    target: str,
+    period: str,
+    exclude_id: int | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """按场所和开课周期核算换班准入，返回（是否准入、说明、容量快照）。"""
+    target_class = find_class(target, venue)
+    if target_class is None:
+        return False, f"目标班次「{target}」在场所「{venue}」不存在或已撤回", {}
+    if target_class.get("status") == CLASS_ENDED:
+        return False, f"目标班次「{target}」已结束，本期不再接收调入", {}
+    if target_class.get("开课周期") != period:
+        return False, (f"目标班次「{target}」开课周期为「{target_class.get('开课周期')}」，"
+                       f"与本期「{period}」不一致"), {}
+    origin_class = find_class(origin, venue)
+    if origin_class is None:
+        return False, f"原班次「{origin}」在场所「{venue}」不存在或已撤回", {}
+    if origin_class.get("开课周期") != period:
+        return False, (f"原班次「{origin}」开课周期为「{origin_class.get('开课周期')}」，"
+                       f"与本期「{period}」不一致"), {}
+    if origin_class.get("status") == CLASS_ENDED:
+        return False, f"原班次「{origin}」已结束，不能作为调出班次", {}
+    if origin == target:
+        return False, "原班次与目标班次相同，无需换班", {}
+    current = active_enrollments(student=student)
+    if not current:
+        return False, f"学员「{student}」当前无在读归班，仅实际在读学员可办理换班", {}
+    enrolled_class = current[0].get("班次名称", "")
+    if enrolled_class != origin:
+        return False, (f"学员「{student}」实际在读于「{enrolled_class}」，"
+                       f"与申请原班次「{origin}」不符"), {}
+    cap = class_effective_capacity(target_class)
+    occupied = class_occupancy(target)
+    reserved = class_reserved(target, exclude_id=exclude_id)
+    snapshot = {"有效容量": cap, "硬占用": occupied, "待决预占": reserved}
+    if occupied + reserved >= cap:
+        return False, (f"目标班次「{target}」本期有效容量{cap}席，在读{occupied}人、"
+                       f"待决换班预占{reserved}席，已无可用名额"), snapshot
+    snapshot["占用席次"] = occupied + reserved + 1
+    return True, (f"目标班次「{target}」本期有效容量{cap}席，在读{occupied}人、"
+                  f"待决预占{reserved}席，本次调入占用第{occupied + reserved + 1}席"), snapshot
+
+
+def next_record_number(module: str, prefix: str) -> tuple[int, str]:
+    rows = store.rows(module)
+    number = max((int(r.get("id", 0)) for r in rows), default=0) + 1
+    return number, f"{prefix}-{number:04d}"
+
+
+def apply_voucher(voucher_id: int) -> tuple[dict[str, Any] | None, str]:
+    """办理换班：固化准入快照；准入则在同一事务内迁移归班并占用目标班席位。
+
+    不准入或撤回的凭单不动原班归班，原班席位不会因响应丢失而空给第三人。
+    """
+    voucher = next((r for r in store.rows("class_voucher") if r.get("id") == voucher_id), None)
+    if voucher is None:
+        return None, "换班名额凭单不存在或已归档"
+    status = voucher.get("status")
+    if status == VOUCHER_DONE:
+        return voucher, "该凭单已办理换班，重复办理不会再新建在读归班"
+    if status == VOUCHER_WITHDRAWN:
+        return voucher, "该凭单已撤回，不能办理换班"
+    if status not in (VOUCHER_DRAFT, VOUCHER_PENDING, VOUCHER_ADMITTED, VOUCHER_REJECTED):
+        return voucher, f"凭单当前状态「{status}」不可办理换班"
+
+    student = voucher.get("学员姓名", "")
+    venue = voucher.get("场所名称", "")
+    origin = voucher.get("原班次", "")
+    target = voucher.get("目标班次", "")
+    period = voucher.get("开课周期", "")
+    admitted, reason, snapshot = evaluate_voucher_admission(
+        student, venue, origin, target, period, exclude_id=voucher_id,
+    )
+    history = list(voucher.get("评定履历") or [])
+    history.append({
+        "评定时间": now_text(),
+        "准入结果": VOUCHER_ADMITTED if admitted else VOUCHER_REJECTED,
+        "准入说明": reason,
+        "容量快照": snapshot,
+    })
+    voucher["评定履历"] = history
+    voucher["准入结果"] = VOUCHER_ADMITTED if admitted else VOUCHER_REJECTED
+    voucher["准入说明"] = reason
+    voucher["准入快照"] = snapshot
+    voucher["pending"] = False
+    if not admitted:
+        voucher["status"] = VOUCHER_REJECTED
+        return voucher, f"换班申请不准入：{reason}"
+
+    current = active_enrollments(student=student)
+    if not current:
+        voucher["status"] = VOUCHER_REJECTED
+        voucher["准入结果"] = VOUCHER_REJECTED
+        voucher["准入说明"] = "学员已无在读归班，换班未生效"
+        return voucher, "学员已无在读归班，换班未生效"
+    source_enrollment = current[0]
+    target_class = find_class(target, venue)
+    source_enrollment["status"] = ENROLLMENT_LEFT
+    source_enrollment["pending"] = False
+    source_enrollment["备注说明"] = (
+        str(source_enrollment.get("备注说明") or "")
+        + f"[换班至「{target}」，凭单{voucher.get('凭单编号', '')}]"
+    ).strip()
+
+    enrollment_rows = store.rows("enrollment")
+    new_id, code = next_record_number("enrollment", "ENRL")
+    new_enrollment = {
+        "id": new_id,
+        "status": ENROLLMENT_ACTIVE,
+        "pending": False,
+        "abnormal": False,
+        "学员姓名": student,
+        "场所名称": venue,
+        "班次名称": target,
+        "开课周期": target_class.get("开课周期", period) if target_class else period,
+        "归班编号": code,
+        "关联凭单": voucher.get("凭单编号", ""),
+        "登记编号": code,
+        "负责人": voucher.get("负责人", ""),
+        "生效版本": "v1",
+        "备注说明": f"凭换班名额凭单「{voucher.get('凭单编号', '')}」由「{origin}」调入",
+    }
+    enrollment_rows.append(new_enrollment)
+    voucher["status"] = VOUCHER_DONE
+    voucher["关联归班"] = code
+    return voucher, (f"换班已生效：学员「{student}」由「{origin}」调入「{target}」，"
+                     f"原班席位已按实际结果释放，目标班占用第{snapshot.get('占用席次')}席")
+
+
+def change_class_capacity(
+    class_row: dict[str, Any], new_capacity: Any
+) -> tuple[dict[str, Any] | None, str]:
+    """缩减/上调班次容量；不能低于当前硬占用，待决凭单预占仍受新容量约束。"""
+    capacity = _to_int(new_capacity, default=-1)
+    if capacity < 0:
+        return None, "班次容量须为不小于 0 的整数"
+    if class_row.get("status") == CLASS_ENDED:
+        return None, "班次已结束，容量不再变更"
+    name = class_row.get("班次名称", "")
+    hard_used = class_occupancy(name)
+    if capacity < hard_used:
+        return None, (f"班次「{name}」当前在读与已生效换班共{hard_used}人，"
+                      f"容量不能缩减到{capacity}以下")
+    old_capacity = _to_int(class_row.get("班次容量"), 0)
+    class_row["班次容量"] = capacity
+    effective = class_effective_capacity(class_row)
+    class_row["有效容量"] = effective
+    class_row["容量变更"] = (
+        str(class_row.get("容量变更") or "")
+        + f"[{now_text()}] 班次容量 {old_capacity}→{capacity}，有效容量 {effective}；"
+    ).strip()
+    class_row["生效版本"] = _bump_version(class_row.get("生效版本"))
+    return class_row, (f"班次「{name}」容量已调整为{capacity}，本期有效容量{effective}席；"
+                       f"待决换班申请将按新容量重新核算")
+
+
+def validate_voucher_for_training(
+    voucher_no: str, student: str, period: str
+) -> str | None:
+    """授徒台账关联换班凭单时：凭单须已生效，学员与学习周期须一致。"""
+    if not voucher_no:
+        return None
+    voucher = next((r for r in store.rows("class_voucher")
+                    if r.get("凭单编号") == voucher_no), None)
+    if voucher is None:
+        return f"换班名额凭单「{voucher_no}」不存在"
+    if voucher.get("status") != VOUCHER_DONE:
+        return f"换班名额凭单「{voucher_no}」尚未生效（当前状态：{voucher.get('status')}），不能关联本期台账"
+    if student and voucher.get("学员姓名") != student:
+        return (f"凭单「{voucher_no}」学员为「{voucher.get('学员姓名')}」，"
+                f"与徒弟「{student}」不符")
+    if period and voucher.get("开课周期") != period:
+        return (f"凭单「{voucher_no}」学习周期为「{voucher.get('开课周期')}」，"
+                f"与台账学习周期「{period}」不一致")
+    return None

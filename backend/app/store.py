@@ -31,17 +31,25 @@ class Store:
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def edit(self, module, *extra_modules):
+        """开启写事务；module 及 extra_modules 中的改动都会在同一事务内落库。
+
+        换班生效这类跨模块动作需要同时改写凭单与归班，登记在 extra_modules
+        里的模块与主模块共享同一个 BEGIN IMMEDIATE 事务，避免读到旧快照后
+        各自提交造成席位超发。
+        """
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            names = [module, *extra_modules]
+            snapshots = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, names, snapshots))
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                for name in names:
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(snapshots[name], ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -58,8 +66,10 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, names, snapshots = active
+            if module in snapshots:
+                return snapshots[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
